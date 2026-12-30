@@ -4,7 +4,7 @@ import type {
   JobProcessorSpec,
 } from '@/types.js'
 
-abstract class JobProcessor<TPayload = unknown> {
+export abstract class JobProcessor<TPayload = unknown> {
   public readonly spec: JobProcessorSpec
 
   public constructor(spec: JobProcessorSpec) {
@@ -23,8 +23,4 @@ abstract class JobProcessor<TPayload = unknown> {
   }
 
   public abstract execute(context: JobProcessorContext<TPayload>): Promise<JobExecutionResult>
-}
-
-export {
-  JobProcessor,
 }

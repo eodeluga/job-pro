@@ -26,7 +26,7 @@ Every broker message body must have this shape:
 }
 ```
 
-The dispatcher validates only the envelope. The processor owns validation of `payload`, because the framework cannot know application schemas. Invalid envelopes are rejected before a processor executes. A payload validation failure should be returned as a normal failed execution result if it is non-retryable.
+The envelope must have its own `jobId`, `processorKey`, and `payload` properties. Both identifiers must be non-blank strings. The processor validates `payload` against its application schema. Invalid envelopes are rejected before execution. Returned payload validation failures follow the processor's failure policy.
 
 ## State machine
 
@@ -34,7 +34,7 @@ The dispatcher validates only the envelope. The processor owns validation of `pa
 
 - `completed` when `execute` returns a completed result;
 - `retry_pending` when a processor returns a failure and the retry policy still permits another receive;
-- `failed` when the policy is terminal, retries are exhausted, or the processor throws.
+- `failed` when the policy is terminal, retries are exhausted, or the processor throws or returns an invalid result.
 
 Terminal outcomes are acknowledged through `QueueDriver.deleteMessage`. `retry_pending` leaves the message unacknowledged and optionally calls `changeMessageVisibility` when `delaySeconds` is configured.
 

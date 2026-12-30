@@ -2,14 +2,17 @@ import {
   InvalidJobMessageError,
   JobDispatchError,
 } from '@/errors.js'
+import type { JobDispatchOutcome } from '@/job-dispatch-outcome.interface.js'
 import { createJobObserver, noopJobObservationSink } from '@/job-observation.js'
 import type { JobProcessor } from '@/job-processor.js'
-import { JobProcessorRegistry } from '@/job-processor-registry.js'
+import type { JobProcessorRegistry } from '@/job-processor-registry.js'
+import { getJobErrorDetails, hasVerboseErrors } from '@/runtime-errors.js'
 import {
   JobState,
   type JobExecutionResult,
   type JobMessage,
   type JobObservationSink,
+  type JobObserver,
   type JobProcessorContext,
   type JobStateMetadata,
   type JobStateRecord,
@@ -19,25 +22,33 @@ import {
   type QueueMessage,
 } from '@/types.js'
 
-interface JobDispatchOutcome {
-  readonly status: JobStatus
-}
-
-type JobExecutionFailure = {
-  readonly errorCode: string
-  readonly errorMessage: string
-  readonly errorStack: string | null
-  readonly status: 'failed'
-}
-
 const isRecord = (input: unknown): input is Record<string, unknown> => typeof input === 'object' && input !== null
 
 const isJobMessage = (input: unknown): input is JobMessage<unknown> => isRecord(input)
+  && Object.hasOwn(input, 'jobId')
   && typeof input.jobId === 'string'
+  && input.jobId.trim().length > 0
+  && Object.hasOwn(input, 'processorKey')
   && typeof input.processorKey === 'string'
+  && input.processorKey.trim().length > 0
   && Object.hasOwn(input, 'payload')
 
-class JobDispatcher {
+const isJobExecutionResult = (input: unknown): input is JobExecutionResult => {
+  if (!isRecord(input) || !isRecord(input.result)) {
+    return false
+  }
+
+  const result = input.result
+
+  return result.status === JobState.completed || (
+    result.status === JobState.failed
+    && typeof result.errorCode === 'string'
+    && typeof result.errorMessage === 'string'
+    && (result.errorStack === null || typeof result.errorStack === 'string')
+  )
+}
+
+export class JobDispatcher {
   public constructor(
     private readonly registry: JobProcessorRegistry,
     private readonly queueDriver: QueueDriver,
@@ -73,32 +84,15 @@ class JobDispatcher {
     }
   }
 
-  private getProcessor(processorKey: string): JobProcessor {
-    const processor = this.registry.get(processorKey)
+  private async failDispatch(observer: JobObserver, eventKey: string, message: string, error: unknown): Promise<never> {
+    const details = getJobErrorDetails(error)
+    const verbose = hasVerboseErrors()
 
-    if (processor === undefined) {
-      throw new JobDispatchError(`No registered processor found for key '${processorKey}'`)
-    }
-
-    return processor
-  }
-
-  private getExecutionFailure(error: unknown): JobExecutionFailure {
-    if (error instanceof Error) {
-      return {
-        errorCode: error.name,
-        errorMessage: error.message,
-        errorStack: error.stack ?? null,
-        status: JobState.failed,
-      }
-    }
-
-    return {
-      errorCode: 'UnknownError',
-      errorMessage: 'Unknown job execution error',
-      errorStack: null,
-      status: JobState.failed,
-    }
+    await observer.error(eventKey, message, details)
+    throw new JobDispatchError(
+      verbose ? `${message}: ${details.errorMessage}` : message,
+      verbose ? { cause: error } : undefined
+    )
   }
 
   private hasRetriesRemaining(processor: JobProcessor, message: QueueMessage<JobMessage<unknown>>): boolean {
@@ -114,26 +108,32 @@ class JobDispatcher {
       throw new InvalidJobMessageError('Queued job message must contain string jobId, processorKey, and payload properties')
     }
 
+    if (!Number.isSafeInteger(message.delivery.approximateReceiveCount) || message.delivery.approximateReceiveCount <= 0) {
+      throw new InvalidJobMessageError('Queue delivery approximateReceiveCount must be a positive safe integer')
+    }
+
     const routedMessage: QueueMessage<JobMessage<unknown>> = {
       body: message.body,
       delivery: message.delivery,
       receiptHandle: message.receiptHandle,
     }
-    const processor = this.getProcessor(routedMessage.body.processorKey)
-
-    if (processor.spec.queueName !== routedMessage.delivery.queueName) {
-      throw new JobDispatchError(
-        `Queue '${routedMessage.delivery.queueName}' is not owned by processor '${processor.spec.processorKey}'`
-      )
-    }
-
+    const processor = this.registry.get(routedMessage.body.processorKey)
     const observer = createJobObserver(this.observationSink, {
       correlationId: routedMessage.body.jobId,
       jobId: routedMessage.body.jobId,
-      processorKey: processor.spec.processorKey,
+      processorKey: routedMessage.body.processorKey,
       queueMessageId: routedMessage.delivery.messageId,
       queueName: routedMessage.delivery.queueName,
     })
+
+    if (processor === undefined || processor.spec.queueName !== routedMessage.delivery.queueName) {
+      const detail = processor === undefined
+        ? `No registered processor found for key '${routedMessage.body.processorKey}'`
+        : `Queue '${routedMessage.delivery.queueName}' is not owned by processor '${processor.spec.processorKey}'`
+
+      return this.failDispatch(observer, 'dispatch.route.failed', 'Unable to route queued job', new JobDispatchError(detail))
+    }
+
     const metadata = this.buildMetadata(routedMessage)
     const processorContext = this.buildProcessorContext(routedMessage)
 
@@ -146,7 +146,7 @@ class JobDispatcher {
         timestamp: Date.now(),
       })
     } catch (error) {
-      throw new JobDispatchError(`Unable to mark job '${routedMessage.body.jobId}' as processing: ${String(error)}`)
+      return this.failDispatch(observer, 'dispatch.processing.failed', 'Unable to mark job as processing', error)
     }
 
     let execution: JobExecutionResult
@@ -154,20 +154,35 @@ class JobDispatcher {
 
     try {
       await observer.info('dispatch.execute.started', 'Processor execution started.')
-      execution = await processor.execute(processorContext)
-      await observer.info('dispatch.execute.completed', 'Processor execution completed.', {
-        status: execution.result.status,
-      })
+      const result: unknown = await processor.execute(processorContext)
+      if (!isJobExecutionResult(result)) {
+        throw new JobDispatchError('Processor returned an invalid execution result')
+      }
+
+      execution = result
+      const resultDetails = result.result.status === JobState.failed
+        ? {
+          errorCode: result.result.errorCode,
+          errorMessage: result.result.errorMessage,
+          errorStack: result.result.errorStack,
+          status: result.result.status,
+        }
+        : { status: result.result.status }
+
+      await observer.info('dispatch.execute.completed', 'Processor execution completed.', resultDetails)
     } catch (error) {
       didThrow = true
-      const executionFailure = this.getExecutionFailure(error)
+      const details = getJobErrorDetails(error)
+
       execution = {
-        result: executionFailure,
+        result: {
+          errorCode: details.errorCode,
+          errorMessage: details.errorMessage,
+          errorStack: details.errorStack,
+          status: JobState.failed,
+        },
       }
-      await observer.error('dispatch.execute.threw', 'Processor execution threw an exception.', {
-        errorCode: executionFailure.errorCode,
-        errorMessage: executionFailure.errorMessage,
-      })
+      await observer.error('dispatch.execute.threw', 'Processor execution threw an exception.', details)
     }
 
     const state = this.getFinalState(execution, didThrow, processor, routedMessage, metadata)
@@ -192,14 +207,14 @@ class JobDispatcher {
         status: state.status,
       }
     } catch (error) {
-      throw new JobDispatchError(`Unable to finalise dispatch for job '${routedMessage.body.jobId}': ${String(error)}`)
+      return this.failDispatch(observer, 'dispatch.finalise.failed', 'Unable to finalise dispatch', error)
     }
   }
 
   private async applyRetryDelay(
     processor: JobProcessor,
     message: QueueMessage<JobMessage<unknown>>,
-    observer: ReturnType<typeof createJobObserver>
+    observer: JobObserver
   ): Promise<void> {
     if (processor.spec.failurePolicy.action !== 'retry' || processor.spec.failurePolicy.delaySeconds === undefined) {
       return
@@ -232,13 +247,14 @@ class JobDispatcher {
     const status = !didThrow && this.hasRetriesRemaining(processor, message)
       ? JobState.retryPending
       : JobState.failed
+    const verbose = hasVerboseErrors()
 
     return {
       metadata: {
         ...metadata,
         errorCode: execution.result.errorCode,
-        errorMessage: execution.result.errorMessage,
-        errorStack: execution.result.errorStack,
+        errorMessage: verbose ? execution.result.errorMessage : 'Job execution failed',
+        errorStack: verbose ? execution.result.errorStack : null,
       },
       status,
       timestamp: Date.now(),
@@ -246,7 +262,4 @@ class JobDispatcher {
   }
 }
 
-export {
-  JobDispatcher,
-  type JobDispatchOutcome,
-}
+export type { JobDispatchOutcome } from '@/job-dispatch-outcome.interface.js'

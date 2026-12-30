@@ -1,30 +1,9 @@
-interface JobCircuitBreakerConfig {
-  readonly backoffMultiplier: number
-  readonly failureThreshold: number
-  readonly halfOpenMaxMessages: number
-  readonly maxOpenMs: number
-  readonly openMs: number
-  readonly windowMs: number
-}
-
-type JobCircuitBreakerState = 'closed' | 'half_open' | 'open'
-
-interface JobCircuitBreakerObservability {
-  readonly circuitEnabled: boolean
-  readonly circuitFailureCount: number
-  readonly circuitFailureThreshold: number | null
-  readonly circuitLastFailureAt: Date | null
-  readonly circuitNextRetryAt: Date | null
-  readonly circuitOpenedAt: Date | null
-  readonly circuitState: JobCircuitBreakerState
-  readonly circuitWindowMs: number | null
-}
-
-interface JobCircuitBreakerDecision {
-  readonly observability: JobCircuitBreakerObservability
-  readonly shouldPoll: boolean
-  readonly transition: JobCircuitBreakerState | null
-}
+import type {
+  JobCircuitBreakerConfig,
+  JobCircuitBreakerDecision,
+  JobCircuitBreakerObservability,
+  JobCircuitBreakerState,
+} from '@/job-circuit-breaker.interface.js'
 
 type JobCircuitBreakerRecord = {
   failureTimestamps: number[]
@@ -36,24 +15,34 @@ type JobCircuitBreakerRecord = {
   state: JobCircuitBreakerState
 }
 
-class JobCircuitBreaker {
+const maximumDateTimestamp = 8_640_000_000_000_000
+
+export class JobCircuitBreaker {
   private readonly recordsByProcessorKey = new Map<string, JobCircuitBreakerRecord>()
 
   public constructor(
     private readonly config: JobCircuitBreakerConfig,
     private readonly now: () => Date = () => new Date()
   ) {
-    const values = [
-      config.backoffMultiplier,
-      config.failureThreshold,
-      config.halfOpenMaxMessages,
-      config.maxOpenMs,
-      config.openMs,
-      config.windowMs,
-    ]
+    if (!Number.isSafeInteger(config.failureThreshold) || config.failureThreshold <= 0) {
+      throw new Error('Circuit breaker failureThreshold must be a positive safe integer')
+    }
 
-    if (values.some((value) => value <= 0)) {
-      throw new Error('Circuit breaker configuration values must be greater than zero')
+    if (!Number.isSafeInteger(config.halfOpenMaxMessages) || config.halfOpenMaxMessages <= 0) {
+      throw new Error('Circuit breaker halfOpenMaxMessages must be a positive safe integer')
+    }
+
+    const durations = [config.maxOpenMs, config.openMs, config.windowMs]
+    if (durations.some((duration) => !Number.isFinite(duration) || duration <= 0 || duration > maximumDateTimestamp)) {
+      throw new Error('Circuit breaker time durations must be positive and valid for date arithmetic')
+    }
+
+    if (config.openMs > config.maxOpenMs) {
+      throw new Error('Circuit breaker openMs must be less than or equal to maxOpenMs')
+    }
+
+    if (!Number.isFinite(config.backoffMultiplier) || config.backoffMultiplier < 1) {
+      throw new Error('Circuit breaker backoffMultiplier must be a finite number greater than or equal to 1')
     }
   }
 
@@ -120,7 +109,7 @@ class JobCircuitBreaker {
       ? Math.min(Math.round(record.openMs * this.config.backoffMultiplier), this.config.maxOpenMs)
       : this.config.openMs
 
-    record.nextRetryAt = timestamp + openMs
+    record.nextRetryAt = Math.min(timestamp + openMs, maximumDateTimestamp)
     record.openMs = openMs
     record.openedAt = timestamp
     record.probeInFlight = false
@@ -224,10 +213,9 @@ class JobCircuitBreaker {
   }
 }
 
-export {
-  JobCircuitBreaker,
-  type JobCircuitBreakerConfig,
-  type JobCircuitBreakerDecision,
-  type JobCircuitBreakerObservability,
-  type JobCircuitBreakerState,
-}
+export type {
+  JobCircuitBreakerConfig,
+  JobCircuitBreakerDecision,
+  JobCircuitBreakerObservability,
+  JobCircuitBreakerState,
+} from '@/job-circuit-breaker.interface.js'

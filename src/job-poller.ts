@@ -1,45 +1,21 @@
+import { JobProError } from '@/errors.js'
 import {
   JobCircuitBreaker,
-  type JobCircuitBreakerConfig,
   type JobCircuitBreakerObservability,
   type JobCircuitBreakerState,
 } from '@/job-circuit-breaker.js'
-import type { JobDispatchOutcome } from '@/job-dispatcher.js'
-import { JobDispatcher } from '@/job-dispatcher.js'
+import type { JobDispatcher, JobDispatchOutcome } from '@/job-dispatcher.js'
 import { appendBestEffort, noopJobObservationSink } from '@/job-observation.js'
+import type { JobPollerOptions, JobPollingObservability } from '@/job-poller.interface.js'
 import type { JobProcessor } from '@/job-processor.js'
-import { JobProcessorRegistry } from '@/job-processor-registry.js'
+import type { JobProcessorRegistry } from '@/job-processor-registry.js'
+import { getJobErrorDetails, hasVerboseErrors } from '@/runtime-errors.js'
 import {
   JobState,
   type JobObservationSink,
   type QueueDriver,
+  type QueueMessage,
 } from '@/types.js'
-
-interface QueuePollerObservability extends JobCircuitBreakerObservability {
-  readonly isExecuting: boolean
-  readonly isRunning: boolean
-  readonly lastErrorMessage: string | null
-  readonly lastFinishedAt: Date | null
-  readonly lastPolledAt: Date | null
-  readonly lastReceivedMessageCount: number
-  readonly pollingMs: number
-  readonly processorKey: string
-  readonly queueName: string
-  readonly totalMessagesReceived: number
-  readonly visibilityTimeoutSeconds: number | null
-}
-
-interface JobPollingObservability {
-  readonly activePollerCount: number
-  readonly isRunning: boolean
-  readonly pollerCount: number
-  readonly pollers: QueuePollerObservability[]
-}
-
-interface JobPollerOptions {
-  readonly circuitBreaker?: JobCircuitBreakerConfig
-  readonly maxMessages?: number
-}
 
 type QueuePoller = {
   isExecuting: boolean
@@ -63,8 +39,8 @@ const defaultCircuitObservability: JobCircuitBreakerObservability = {
   circuitWindowMs: null,
 }
 
-class JobPoller {
-  private circuitBreaker?: JobCircuitBreaker
+export class JobPoller {
+  private readonly circuitBreaker?: JobCircuitBreaker
   private readonly maxMessages: number
   private readonly pollersByProcessorKey = new Map<string, QueuePoller>()
 
@@ -77,8 +53,8 @@ class JobPoller {
   ) {
     this.maxMessages = options.maxMessages ?? 1
 
-    if (this.maxMessages <= 0) {
-      throw new Error('maxMessages must be greater than zero')
+    if (!Number.isSafeInteger(this.maxMessages) || this.maxMessages <= 0) {
+      throw new Error('maxMessages must be a positive safe integer')
     }
 
     if (options.circuitBreaker !== undefined) {
@@ -160,19 +136,40 @@ class JobPoller {
     await this.appendCircuitObservation(poller, 'circuit.closed', 'Processor circuit closed after a successful probe.')
   }
 
-  private async recordDispatchOutcome(poller: QueuePoller, outcome: JobDispatchOutcome): Promise<void> {
+  private async recordCircuitOutcome(poller: QueuePoller, completed: boolean): Promise<void> {
     if (this.circuitBreaker === undefined) {
       return
     }
 
-    const transition = outcome.status === JobState.completed
+    const transition = completed
       ? this.circuitBreaker.recordSuccess(poller.processor.spec.processorKey)
       : this.circuitBreaker.recordFailure(poller.processor.spec.processorKey)
 
     await this.handleCircuitTransition(poller, transition)
   }
 
-  private async dispatchMessages(poller: QueuePoller, maxMessages: number): Promise<void> {
+  private async dispatchMessage(poller: QueuePoller, message: QueueMessage): Promise<JobDispatchOutcome> {
+    if (message.delivery.queueName !== poller.processor.spec.queueName) {
+      throw new Error('The queue driver returned a delivery from a different queue')
+    }
+
+    await appendBestEffort(this.observationSink, {
+      correlationId: message.delivery.messageId,
+      eventKey: 'queue.receive.message_received',
+      level: 'info',
+      message: 'Queue message received.',
+      queueMessageId: message.delivery.messageId,
+      queueName: message.delivery.queueName,
+    })
+
+    return this.dispatcher.dispatch(message)
+  }
+
+  private async dispatchMessages(
+    poller: QueuePoller,
+    maxMessages: number,
+    circuitState: JobCircuitBreakerState
+  ): Promise<PromiseRejectedResult | undefined> {
     const messages = await this.queueDriver.receiveMessages({
       maxMessages,
       queueName: poller.processor.spec.queueName,
@@ -180,6 +177,10 @@ class JobPoller {
         ? {}
         : { visibilityTimeoutSeconds: poller.processor.spec.visibilityTimeoutSeconds }),
     })
+
+    if (messages.length > maxMessages) {
+      throw new Error('The queue driver returned more messages than requested')
+    }
 
     poller.lastErrorMessage = null
     poller.lastPolledAt = new Date()
@@ -195,19 +196,20 @@ class JobPoller {
       return
     }
 
-    await Promise.all(messages.map(async (message) => {
-      await appendBestEffort(this.observationSink, {
-        correlationId: message.delivery.messageId,
-        eventKey: 'queue.receive.message_received',
-        level: 'info',
-        message: 'Queue message received.',
-        queueMessageId: message.delivery.messageId,
-        queueName: message.delivery.queueName,
-      })
-      const outcome = await this.dispatcher.dispatch(message)
+    const outcomes = await Promise.allSettled(messages.map((message) => this.dispatchMessage(poller, message)))
+    const isCompleted = (outcome: PromiseSettledResult<JobDispatchOutcome>): boolean => {
+      return outcome.status === 'fulfilled' && outcome.value.status === JobState.completed
+    }
 
-      await this.recordDispatchOutcome(poller, outcome)
-    }))
+    if (circuitState === 'half_open') {
+      await this.recordCircuitOutcome(poller, outcomes.every(isCompleted))
+    } else {
+      for (const outcome of outcomes) {
+        await this.recordCircuitOutcome(poller, isCompleted(outcome))
+      }
+    }
+
+    return outcomes.find((outcome) => outcome.status === 'rejected')
   }
 
   private getPoller(processorKey: string): QueuePoller {
@@ -229,8 +231,8 @@ class JobPoller {
         isExecuting: poller.isExecuting,
         isRunning: poller.intervalRef !== undefined,
         lastErrorMessage: poller.lastErrorMessage,
-        lastFinishedAt: poller.lastFinishedAt,
-        lastPolledAt: poller.lastPolledAt,
+        lastFinishedAt: poller.lastFinishedAt === null ? null : new Date(poller.lastFinishedAt),
+        lastPolledAt: poller.lastPolledAt === null ? null : new Date(poller.lastPolledAt),
         lastReceivedMessageCount: poller.lastReceivedMessageCount,
         pollingMs: poller.processor.spec.pollingMs,
         processorKey: poller.processor.spec.processorKey,
@@ -256,6 +258,7 @@ class JobPoller {
     }
 
     poller.isExecuting = true
+    let dispatchFailure: PromiseRejectedResult | undefined
 
     try {
       const decision = this.circuitBreaker?.beforePoll(processorKey)
@@ -270,24 +273,39 @@ class JobPoller {
         }
       }
 
-      await this.dispatchMessages(
-        poller,
-        this.getMaxMessages(poller, decision?.observability.circuitState ?? 'closed')
-      )
-    } catch (error) {
-      poller.lastErrorMessage = error instanceof Error ? error.message : 'Unknown polling error'
-      const transition = this.circuitBreaker?.recordFailure(processorKey) ?? null
+      const circuitState = decision?.observability.circuitState ?? 'closed'
 
-      await this.handleCircuitTransition(poller, transition)
+      dispatchFailure = await this.dispatchMessages(poller, this.getMaxMessages(poller, circuitState), circuitState)
+      if (dispatchFailure !== undefined) {
+        const reason: unknown = dispatchFailure.reason
+        throw reason
+      }
+    } catch (error) {
+      const message = 'Queue receive or dispatch failed.'
+      const details = getJobErrorDetails(error)
+      const verbose = hasVerboseErrors()
+
+      poller.lastErrorMessage = verbose ? details.errorMessage : message
+
+      if (dispatchFailure === undefined) {
+        await this.handleCircuitTransition(poller, this.circuitBreaker?.recordFailure(processorKey) ?? null)
+      }
+
       await appendBestEffort(this.observationSink, {
         correlationId: `queue:${poller.processor.spec.queueName}`,
+        data: details,
         eventKey: 'queue.receive.failed',
         level: 'error',
-        message: 'Queue receive or dispatch failed.',
+        message,
         processorKey,
         queueName: poller.processor.spec.queueName,
       })
-      throw error
+
+      if (verbose) {
+        throw error
+      }
+
+      throw new JobProError(message)
     } finally {
       poller.isExecuting = false
       poller.lastFinishedAt = new Date()
@@ -295,18 +313,26 @@ class JobPoller {
   }
 
   public start(): JobPollingObservability {
+    const processors = this.registry.getAll()
+    const previousPollers = new Map(this.pollersByProcessorKey)
+
     this.stop()
     this.pollersByProcessorKey.clear()
 
-    for (const processor of this.registry.getAll()) {
-      const poller = this.createPoller(processor)
+    for (const processor of processors) {
+      const previousPoller = previousPollers.get(processor.spec.processorKey)
+      const poller = previousPoller?.isExecuting === true ? previousPoller : this.createPoller(processor)
 
       poller.intervalRef = setInterval(() => {
         this.pollOnce(processor.spec.processorKey).catch((error: unknown) => {
-          console.error(`[job-pro] polling failed for '${processor.spec.processorKey}'`, error)
+          const message = `[job-pro] polling failed for '${processor.spec.processorKey}'`
+          if (hasVerboseErrors()) {
+            console.error(message, error)
+          } else {
+            console.error(message)
+          }
         })
       }, processor.spec.pollingMs)
-      poller.intervalRef.unref?.()
       this.pollersByProcessorKey.set(processor.spec.processorKey, poller)
     }
 
@@ -325,9 +351,4 @@ class JobPoller {
   }
 }
 
-export {
-  JobPoller,
-  type JobPollerOptions,
-  type JobPollingObservability,
-  type QueuePollerObservability,
-}
+export type { JobPollerOptions, JobPollingObservability, QueuePollerObservability } from '@/job-poller.interface.js'

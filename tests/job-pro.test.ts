@@ -1,5 +1,6 @@
 import {
   JobCircuitBreaker,
+  JobDispatchError,
   JobDispatcher,
   JobPoller,
   JobProcessor,
@@ -17,9 +18,11 @@ import {
   type QueueMessage,
 } from '@/index.js'
 import {
+  afterEach,
   describe,
   expect,
   it,
+  vi,
 } from 'vitest'
 
 type TestPayload = {
@@ -193,6 +196,10 @@ const createMessage = (processorKey: string, approximateReceiveCount = 1): Queue
 })
 
 describe('job-pro', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs()
+  })
+
   it('derives a queue name and validates an acyclic workflow when it starts', () => {
     const registry = new JobProcessorRegistry()
     const emailProcessor = createProcessor('complete', {
@@ -387,5 +394,214 @@ describe('job-pro', () => {
       body: invalidMessage,
     })).rejects.toThrow('jobId')
     expect(processor.executionCount).toBe(0)
+  })
+
+  it('waits for the whole batch after a dispatch rejection, including across a restart', async () => {
+    const processor = createProcessor('complete', { failurePolicy: { action: 'fail' }, pollingMs: 1000 })
+    const registry = new JobProcessorRegistry()
+    const message = createMessage(processor.spec.processorKey)
+    const queueDriver = new PollableQueueDriver([{ ...message, body: null }, message, message])
+    const receive = vi.spyOn(queueDriver, 'receiveMessages')
+    const dispatcher = new JobDispatcher(registry, queueDriver, new RecordedStateStore())
+    const poller = new JobPoller(dispatcher, queueDriver, registry, undefined, { maxMessages: 2 })
+    let finish: (result: JobExecutionResult) => void = () => {}
+    const pending = new Promise<JobExecutionResult>((resolve) => {
+      finish = resolve
+    })
+    const completedResult = { result: { status: JobState.completed } }
+    vi.spyOn(processor, 'execute').mockReturnValueOnce(pending).mockResolvedValue(completedResult)
+    registry.register(processor)
+    poller.start()
+
+    const firstPoll = expect(poller.pollOnce(processor.spec.processorKey)).rejects.toThrow('Queue receive or dispatch failed.')
+    try {
+      await new Promise<void>((resolve) => { setImmediate(resolve) })
+      expect(poller.getObservability().pollers[0]?.isExecuting).toBe(true)
+
+      poller.start()
+      await poller.pollOnce(processor.spec.processorKey)
+
+      expect(receive).toHaveBeenCalledTimes(1)
+    } finally {
+      finish(completedResult)
+      poller.stop()
+      await firstPoll
+    }
+
+    await poller.pollOnce(processor.spec.processorKey)
+    expect(receive).toHaveBeenCalledTimes(2)
+  })
+
+  it('reopens a half-open circuit when a batch contains a success and a failure', async () => {
+    const processor = createProcessor('complete', { failurePolicy: { action: 'fail' }, pollingMs: 1000 })
+    const registry = new JobProcessorRegistry()
+    const message = createMessage(processor.spec.processorKey)
+    const queueDriver = new PollableQueueDriver([message])
+    const dispatcher = new JobDispatcher(registry, queueDriver, new RecordedStateStore())
+    const poller = new JobPoller(dispatcher, queueDriver, registry, undefined, {
+      circuitBreaker: {
+        backoffMultiplier: 2,
+        failureThreshold: 1,
+        halfOpenMaxMessages: 2,
+        maxOpenMs: 1000,
+        openMs: 10,
+        windowMs: 1000,
+      },
+      maxMessages: 2,
+    })
+    const failedResult = {
+      result: {
+        errorCode: 'TestFailure',
+        errorMessage: 'Test processor failed',
+        errorStack: null,
+        status: JobState.failed,
+      },
+    }
+    vi.spyOn(processor, 'execute')
+      .mockResolvedValueOnce(failedResult)
+      .mockResolvedValueOnce({ result: { status: JobState.completed } })
+      .mockResolvedValueOnce(failedResult)
+    registry.register(processor)
+    vi.useFakeTimers()
+    vi.setSystemTime(0)
+    poller.start()
+
+    try {
+      await poller.pollOnce(processor.spec.processorKey)
+      expect(poller.getObservability().pollers[0]?.circuitState).toBe('open')
+
+      queueDriver.messages.push(message, message)
+      vi.setSystemTime(10)
+      await poller.pollOnce(processor.spec.processorKey)
+
+      expect(poller.getObservability().pollers[0]).toMatchObject({
+        circuitNextRetryAt: new Date(30),
+        circuitState: 'open',
+      })
+    } finally {
+      poller.stop()
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([0, 1.5, Number.NaN, Number.POSITIVE_INFINITY])('rejects an invalid receive count of %s', async (receiveCount) => {
+    const processor = createProcessor('complete', { failurePolicy: { action: 'fail' }, pollingMs: 1000 })
+    const registry = new JobProcessorRegistry()
+    const queueDriver = new RecordedQueueDriver()
+    const stateStore = new RecordedStateStore()
+    const dispatcher = new JobDispatcher(registry, queueDriver, stateStore)
+
+    registry.register(processor)
+
+    await expect(dispatcher.dispatch(createMessage(processor.spec.processorKey, receiveCount)))
+      .rejects.toThrow('approximateReceiveCount')
+    expect(processor.executionCount).toBe(0)
+    expect(stateStore.recordsByJobId.size).toBe(0)
+    expect(queueDriver.deletedReceiptHandles).toEqual([])
+  })
+
+  it('makes an invalid processor result terminal under a retry policy', async () => {
+    const processor = createProcessor('complete', {
+      failurePolicy: { action: 'retry', maxRetries: 3 },
+      pollingMs: 1000,
+    })
+    const registry = new JobProcessorRegistry()
+    const queueDriver = new RecordedQueueDriver()
+    const stateStore = new RecordedStateStore()
+    const dispatcher = new JobDispatcher(registry, queueDriver, stateStore)
+
+    // JavaScript processors can return values outside the TypeScript contract.
+    vi.spyOn(processor, 'execute').mockResolvedValue({ result: null } as unknown as JobExecutionResult)
+    registry.register(processor)
+
+    await expect(dispatcher.dispatch(createMessage(processor.spec.processorKey))).resolves.toEqual({ status: JobState.failed })
+    expect(stateStore.recordsByJobId.get('job-1')?.map((record) => record.status)).toEqual([
+      JobState.processing,
+      JobState.failed,
+    ])
+    expect(queueDriver.deletedReceiptHandles).toEqual(['receipt-1'])
+  })
+
+  it.each([Number.NaN, 0.5, 2_147_483_648])('rejects an unusable polling interval of %s ms', (pollingMs) => {
+    const processor = createProcessor('complete', { failurePolicy: { action: 'fail' }, pollingMs })
+    const registry = new JobProcessorRegistry()
+
+    expect(() => registry.register(processor)).toThrow('pollingMs')
+  })
+
+  it.each([undefined, '1', 'TRUE'])('keeps full processor failure telemetry with verbose errors set to %s', async (setting) => {
+    vi.stubEnv('JOBPRO_VERBOSE_ERRORS', setting)
+    const processor = createProcessor('complete', { failurePolicy: { action: 'fail' }, pollingMs: 1000 })
+    const registry = new JobProcessorRegistry()
+    const queueDriver = new RecordedQueueDriver()
+    const observationSink = new RecordedObservationSink()
+    const stateStore = new RecordedStateStore()
+    const dispatcher = new JobDispatcher(registry, queueDriver, stateStore, observationSink)
+    const error = new Error('Full processor diagnostics')
+    vi.spyOn(processor, 'execute').mockRejectedValue(error)
+    registry.register(processor)
+
+    await expect(dispatcher.dispatch(createMessage(processor.spec.processorKey))).resolves.toEqual({ status: JobState.failed })
+
+    const state = stateStore.recordsByJobId.get('job-1')?.at(-1)
+    expect(state?.metadata.errorMessage).toBe(setting === undefined ? 'Job execution failed' : error.message)
+    expect(state?.metadata.errorStack).toBe(setting === undefined ? null : error.stack)
+    expect(observationSink.observations.find((event) => event.eventKey === 'dispatch.execute.threw')?.data).toMatchObject({
+      errorMessage: error.message,
+      errorStack: error.stack,
+    })
+  })
+
+  it.each([undefined, 'true'])('exposes the state-store error cause only with verbose errors set to %s', async (setting) => {
+    vi.stubEnv('JOBPRO_VERBOSE_ERRORS', setting)
+    const processor = createProcessor('complete', { failurePolicy: { action: 'fail' }, pollingMs: 1000 })
+    const registry = new JobProcessorRegistry()
+    const observationSink = new RecordedObservationSink()
+    const stateStore = new RecordedStateStore()
+    const error = new Error('Full state-store diagnostics')
+    vi.spyOn(stateStore, 'append').mockRejectedValue(error)
+    registry.register(processor)
+
+    const dispatcher = new JobDispatcher(registry, new RecordedQueueDriver(), stateStore, observationSink)
+    const failure = await dispatcher.dispatch(createMessage(processor.spec.processorKey)).catch((reason: unknown) => reason)
+
+    expect(failure).toBeInstanceOf(JobDispatchError)
+    if (setting === undefined) {
+      expect(failure).toMatchObject({ message: 'Unable to mark job as processing' })
+      expect(failure).not.toHaveProperty('cause')
+    } else {
+      expect(failure).toHaveProperty('cause', error)
+      expect(failure).toHaveProperty('message', expect.stringContaining(error.message))
+    }
+
+    expect(observationSink.observations.find((event) => event.eventKey === 'dispatch.processing.failed')?.data).toMatchObject({
+      errorMessage: error.message,
+      errorStack: error.stack,
+    })
+  })
+
+  it('redacts queue receive errors in the polling API and health but sends details to telemetry', async () => {
+    vi.stubEnv('JOBPRO_VERBOSE_ERRORS', undefined)
+    const processor = createProcessor('complete', { failurePolicy: { action: 'fail' }, pollingMs: 1000 })
+    const registry = new JobProcessorRegistry()
+    const queueDriver = new RecordedQueueDriver()
+    const observationSink = new RecordedObservationSink()
+    const dispatcher = new JobDispatcher(registry, queueDriver, new RecordedStateStore(), observationSink)
+    const poller = new JobPoller(dispatcher, queueDriver, registry, observationSink)
+    const error = new Error('Full queue receive diagnostics')
+    vi.spyOn(queueDriver, 'receiveMessages').mockRejectedValue(error)
+    registry.register(processor)
+    poller.start()
+
+    try {
+      await expect(poller.pollOnce(processor.spec.processorKey)).rejects.toThrow('Queue receive or dispatch failed.')
+      expect(poller.getObservability().pollers[0]?.lastErrorMessage).toBe('Queue receive or dispatch failed.')
+      expect(observationSink.observations.find((event) => event.eventKey === 'queue.receive.failed')?.data).toMatchObject({
+        errorMessage: error.message,
+        errorStack: error.stack,
+      })
+    } finally {
+      poller.stop()
+    }
   })
 })

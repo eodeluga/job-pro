@@ -11,7 +11,9 @@ Implement `QueueDriver` once per broker. The framework deliberately keeps the in
 | `deleteMessage` | Acknowledge the exact receipt handle after a terminal state is persisted. |
 | `changeMessageVisibility` | Extend or defer the visibility of the exact receipt handle for a retry. |
 
-`visibilityExpiresAt` should be `null` when the broker cannot provide it. `approximateReceiveCount` must be a positive count for the delivery being processed; retry enforcement depends on it.
+`visibilityExpiresAt` should be `null` when the broker cannot provide it. `approximateReceiveCount` must be a positive safe integer for the current delivery. The dispatcher uses it to enforce retry limits.
+
+Use the broker's redrive or dead-letter policy for malformed envelopes. Dispatch rejects them before processing or acknowledgement.
 
 ## Adapter sketch
 

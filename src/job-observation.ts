@@ -1,3 +1,4 @@
+import { hasVerboseErrors } from '@/runtime-errors.js'
 import type {
   JobObservationInput,
   JobObservationLevel,
@@ -19,7 +20,11 @@ const appendBestEffort = async (sink: JobObservationSink, input: JobObservationI
   try {
     await sink.append(input)
   } catch (error) {
-    console.error('[job-pro] observation sink failed', error)
+    if (hasVerboseErrors()) {
+      console.error('[job-pro] observation sink failed', error)
+    } else {
+      console.error('[job-pro] observation sink failed')
+    }
   }
 }
 

@@ -1,19 +1,12 @@
-class JobProError extends Error {
-  public constructor(message: string) {
-    super(message)
+export class JobProError extends Error {
+  public constructor(message: string, options?: ErrorOptions) {
+    super(message, options)
     this.name = this.constructor.name
   }
 }
 
-class InvalidJobMessageError extends JobProError { }
+export class InvalidJobMessageError extends JobProError { }
 
-class JobDispatchError extends JobProError { }
+export class JobDispatchError extends JobProError { }
 
-class JobProcessorRegistrationError extends JobProError { }
-
-export {
-  InvalidJobMessageError,
-  JobDispatchError,
-  JobProcessorRegistrationError,
-  JobProError,
-}
+export class JobProcessorRegistrationError extends JobProError { }
