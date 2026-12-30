@@ -21,6 +21,13 @@ type EmailDigestPayload = {
   reportId: string
 }
 
+const isEmailDigestPayload = (input: unknown): input is EmailDigestPayload => typeof input === 'object'
+  && input !== null
+  && 'recipient' in input
+  && typeof input.recipient === 'string'
+  && 'reportId' in input
+  && typeof input.reportId === 'string'
+
 class ConsoleObservationSink implements JobObservationSink {
   public append(input: JobObservationInput): Promise<void> {
     console.log(`[${input.level}] ${input.eventKey}: ${input.message}`)
@@ -38,13 +45,19 @@ class InMemoryStateStore implements JobStateStore {
 }
 
 class InMemoryQueueDriver implements QueueDriver {
+  private readonly inFlight = new Map<string, QueueMessage>()
   private readonly messages: QueueMessage<unknown>[] = []
+  private nextMessageNumber = 1
 
   public changeMessageVisibility(): Promise<void> {
     return Promise.resolve()
   }
 
   public deleteMessage(input: { receiptHandle: string }): Promise<void> {
+    if (!this.inFlight.delete(input.receiptHandle)) {
+      return Promise.reject(new Error('Cannot acknowledge an unknown receipt handle'))
+    }
+
     console.log(`Acknowledged ${input.receiptHandle}`)
 
     return Promise.resolve()
@@ -54,7 +67,8 @@ class InMemoryQueueDriver implements QueueDriver {
     body: JobMessage
     queueName: string
   }): Promise<QueueEnqueueReceipt> {
-    const messageId = `message-${this.messages.length + 1}`
+    const messageId = `message-${this.nextMessageNumber}`
+    this.nextMessageNumber += 1
 
     this.messages.push({
       body: input.body,
@@ -85,31 +99,40 @@ class InMemoryQueueDriver implements QueueDriver {
     for (const message of matchingMessages) {
       const messageIndex = this.messages.indexOf(message)
       this.messages.splice(messageIndex, 1)
+      // The example reserves deliveries until acknowledgement and omits timed redelivery.
+      this.inFlight.set(message.receiptHandle, message)
     }
 
     return Promise.resolve(matchingMessages)
   }
 }
 
-class EmailDigestProcessor extends JobProcessor<EmailDigestPayload> {
+class EmailDigestProcessor extends JobProcessor {
   public constructor() {
     super(JobProcessor.createSpec({
       failurePolicy: {
-        action: 'retry',
-        delaySeconds: 30,
-        maxRetries: 3,
+        action: 'fail',
       },
       pollingMs: 1000,
       processorKey: 'email-digest',
     }))
   }
 
-  public async execute(context: JobProcessorContext<EmailDigestPayload>): Promise<JobExecutionResult> {
-    await context.observe.info('email.send.started', 'Sending report digest.', {
-      recipient: context.job.payload.recipient,
-      reportId: context.job.payload.reportId,
-    })
-    console.log(`Sent ${context.job.payload.reportId} to ${context.job.payload.recipient}`)
+  public async execute(context: JobProcessorContext): Promise<JobExecutionResult> {
+    const payload = context.job.payload
+    if (!isEmailDigestPayload(payload)) {
+      return {
+        result: {
+          errorCode: 'InvalidPayload',
+          errorMessage: 'Email digest requires a recipient and report ID.',
+          errorStack: null,
+          status: JobState.failed,
+        },
+      }
+    }
+
+    await context.observe.info('email.send.started', 'Sending report digest.')
+    console.log(`Sent digest for report ${payload.reportId}`)
 
     return {
       result: {
@@ -141,8 +164,12 @@ const main = async (): Promise<void> => {
     queueName: processor.spec.queueName,
   })
   poller.start()
-  await poller.pollOnce(processor.spec.processorKey)
-  poller.stop()
+
+  try {
+    await poller.pollOnce(processor.spec.processorKey)
+  } finally {
+    poller.stop()
+  }
 }
 
 main().catch((error: unknown) => {

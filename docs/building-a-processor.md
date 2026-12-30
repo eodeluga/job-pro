@@ -10,7 +10,14 @@ type ThumbnailPayload = {
   sourceUrl: string
 }
 
-class ThumbnailProcessor extends JobProcessor<ThumbnailPayload> {
+const isThumbnailPayload = (input: unknown): input is ThumbnailPayload => typeof input === 'object'
+  && input !== null
+  && 'assetId' in input
+  && typeof input.assetId === 'string'
+  && 'sourceUrl' in input
+  && typeof input.sourceUrl === 'string'
+
+class ThumbnailProcessor extends JobProcessor {
   public constructor(private readonly imageService: ImageService) {
     super(JobProcessor.createSpec({
       failurePolicy: {
@@ -24,8 +31,20 @@ class ThumbnailProcessor extends JobProcessor<ThumbnailPayload> {
     }))
   }
 
-  public async execute(context: JobProcessorContext<ThumbnailPayload>): Promise<JobExecutionResult> {
-    const result = await this.imageService.createThumbnail(context.job.payload)
+  public async execute(context: JobProcessorContext): Promise<JobExecutionResult> {
+    const payload = context.job.payload
+    if (!isThumbnailPayload(payload)) {
+      return {
+        result: {
+          errorCode: 'InvalidPayload',
+          errorMessage: 'The thumbnail payload must include an asset ID and source URL.',
+          errorStack: null,
+          status: 'failed',
+        },
+      }
+    }
+
+    const result = await this.imageService.createThumbnail(payload)
 
     if (!result.ok) {
       return {
@@ -57,16 +76,9 @@ Thrown exceptions are treated as unexpected terminal failures. They are recorded
 
 ## Validate payloads at the edge of business logic
 
-The framework validates the outer envelope only. Check payloads before using them. A schema validator is ideal, but a type guard also works:
+The processor receives its payload as `unknown` and narrows it with `isThumbnailPayload` before calling the service. A schema parser can perform the same check. If the service fetches the source URL, it also needs to enforce which sources the application allows.
 
-```ts
-const isThumbnailPayload = (input: unknown): input is ThumbnailPayload => typeof input === 'object'
-  && input !== null
-  && typeof input.assetId === 'string'
-  && typeof input.sourceUrl === 'string'
-```
-
-If the check fails, return a failed result with a stable error code such as `InvalidPayload`. Configure the processor with `failurePolicy: { action: 'fail' }` when a bad payload can never become valid later.
+The example's retry policy applies to `InvalidPayload` as well as `ThumbnailFailed`. For a queue whose failures should all be terminal, use `failurePolicy: { action: 'fail' }`.
 
 ## Chain a workflow
 
