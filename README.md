@@ -1,6 +1,6 @@
-# job-pro
+# @eodeluga/job-pro
 
-`job-pro` is a broker-agnostic TypeScript framework for building reliable background job processors. It owns dispatching, retries, acknowledgement, polling, circuit breaking, workflow validation, state transitions, and structured observations. You retain ownership of your broker, persistence, payload validation, and business logic.
+`@eodeluga/job-pro` is a broker-agnostic TypeScript framework for building reliable background job processors. It owns dispatching, retries, acknowledgement, polling, circuit breaking, workflow validation, state transitions, and structured observations. You retain ownership of your broker, persistence, payload validation, and business logic.
 
 ## Status
 
@@ -8,22 +8,43 @@ This is the initial standalone extraction from a production processor runtime. I
 
 ## Install
 
-Until it is published to npm, install it directly from GitHub:
+`@eodeluga/job-pro` is ESM-only and requires Node.js 22 or newer.
+
+Once published to npm (publication is pending), install it with:
+
+```bash
+npm install @eodeluga/job-pro
+```
+
+Until then, install it directly from GitHub. npm runs the package's `prepare` hook during this install, which compiles `dist/` from source, so the installed package is immediately usable:
 
 ```bash
 npm install github:eodeluga/job-pro
 ```
 
-## Quick start
-
-The complete runnable example is in `examples/email-digest`.
+For an offline install, build a tarball from a checkout of this repository, then install it in your consumer project:
 
 ```bash
-npm install
+npm ci
+npm pack
+```
+
+`npm pack` runs the same clean build through `prepare` and produces `eodeluga-job-pro-0.1.0.tgz` containing `dist/`, `docs/`, `src/`, `README.md`, `LICENSE`, and `package.json`. Install it offline with:
+
+```bash
+npm install --offline --no-audit --no-fund ./eodeluga-job-pro-0.1.0.tgz
+```
+
+## Quick start
+
+Run the [email digest example](https://github.com/eodeluga/job-pro/tree/main/examples/email-digest) from a repository checkout.
+
+```bash
+npm ci
 npm run example
 ```
 
-Create a processor by extending `JobProcessor`. Its `spec` controls its queue, retry policy, polling interval, optional workflow dependencies, and concurrency ceiling.
+Create a processor by extending `JobProcessor`. Its `spec` controls its queue, retry policy, polling interval, optional workflow dependencies, and concurrency ceiling. Validate the payload inside `execute` before using it.
 
 ```ts
 import {
@@ -31,14 +52,9 @@ import {
   JobState,
   type JobExecutionResult,
   type JobProcessorContext,
-} from 'job-pro'
+} from '@eodeluga/job-pro'
 
-type EmailDigestPayload = {
-  recipient: string
-  reportId: string
-}
-
-class EmailDigestProcessor extends JobProcessor<EmailDigestPayload> {
+class EmailDigestProcessor extends JobProcessor {
   public constructor() {
     super(JobProcessor.createSpec({
       failurePolicy: {
@@ -51,8 +67,9 @@ class EmailDigestProcessor extends JobProcessor<EmailDigestPayload> {
     }))
   }
 
-  public async execute(context: JobProcessorContext<EmailDigestPayload>): Promise<JobExecutionResult> {
-    await sendDigest(context.job.payload)
+  public async execute(context: JobProcessorContext): Promise<JobExecutionResult> {
+    const payload = parseEmailDigestPayload(context.job.payload)
+    await sendDigest(payload)
 
     return {
       result: {
@@ -83,6 +100,8 @@ registry.register(new EmailDigestProcessor())
 poller.start()
 ```
 
+Call `poller.stop()` during shutdown to clear the polling timers.
+
 Use the envelope below when publishing jobs. `jobId` must be durable and idempotent in your application.
 
 ```ts
@@ -96,7 +115,7 @@ const job = {
 }
 ```
 
-## What job-pro provides
+## What @eodeluga/job-pro provides
 
 | Capability | Behaviour |
 | --- | --- |
@@ -110,7 +129,7 @@ const job = {
 
 ## Deliberate boundaries
 
-`job-pro` does not choose your broker, database, schema library, logger, monitoring service, or scheduler. Implement `QueueDriver`, `JobStateStore`, and optionally `JobObservationSink` at your application boundary. Validate each processor payload in `execute` using your preferred validator.
+`@eodeluga/job-pro` does not choose your broker, database, schema library, logger, monitoring service, or scheduler. Implement `QueueDriver`, `JobStateStore`, and optionally `JobObservationSink` at your application boundary. Validate each processor payload in `execute` using your preferred validator.
 
 Workflows are declarative validation, not orchestration. A processor can enqueue the next job after successful work; dependencies protect startup from missing stages and invalid graphs.
 
@@ -123,14 +142,17 @@ Workflows are declarative validation, not orchestration. A processor can enqueue
 
 ## Development
 
+The dev toolchain requires Node.js 22.12+ LTS or Node.js 24+ LTS (the Vite and Rolldown engines pinned in the lockfile enforce this).
+
 ```bash
+npm ci
 npm test
 npm run typecheck
 npm run lint
 npm run build
 ```
 
-The project uses `@/…` aliases in its source, with build-time rewriting so the compiled package uses portable relative imports.
+`npm run build` cleans `dist/`, recompiles it, and rewrites the `@/…` source aliases into portable relative imports. For a release dry run, `npm pack` runs the same clean build through `prepare` and produces `eodeluga-job-pro-0.1.0.tgz`.
 
 ## Licence
 

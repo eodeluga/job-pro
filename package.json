@@ -1,5 +1,5 @@
 {
-  "name": "job-pro",
+  "name": "@eodeluga/job-pro",
   "version": "0.1.0",
   "description": "A broker-agnostic TypeScript framework for reliable background job processors.",
   "bugs": {
@@ -10,6 +10,7 @@
   },
   "homepage": "https://github.com/eodeluga/job-pro#readme",
   "type": "module",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -17,12 +18,16 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "docs",
+    "src"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json && tsc-alias -p tsconfig.build.json",
+    "build": "npm run clean && tsc -p tsconfig.build.json && tsc-alias -p tsconfig.build.json",
+    "clean": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true })\"",
     "example": "tsx examples/email-digest/index.ts",
     "lint": "eslint . --max-warnings=0",
+    "prepare": "npm run build",
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc -p tsconfig.json --noEmit"
